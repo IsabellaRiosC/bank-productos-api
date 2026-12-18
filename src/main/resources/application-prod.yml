@@ -1,0 +1,8 @@
+spring:
+  data:
+    mongodb:
+      auto-index-creation: false  # los índices se gestionan por script/migración
+
+logging:
+  level:
+    root: INFO

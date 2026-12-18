@@ -1,0 +1,83 @@
+name: ci-producer
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Infraestructura compartida con transactions-service: mismo grupo, AKS y Cosmos.
+env:
+  RG: rg-cardops-demo
+  AKS: aks-cardops-demo
+  COSMOS: cosmos-cardops-demo
+  APP: productos-api
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/productos-api
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Build and test
+        run: mvn -B package
+
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ github.sha }}
+
+      - uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Get AKS credentials
+        run: az aks get-credentials -g "$RG" -n "$AKS" --overwrite-existing
+
+      - name: Ensure Cosmos Mongo secret
+        run: |
+          CONN=$(az cosmosdb keys list -g "$RG" -n "$COSMOS" --type connection-strings \
+            --query "connectionStrings[0].connectionString" -o tsv)
+          echo "::add-mask::$CONN"
+          # Misma base que transactions-service (bankx), coleccion propia "Productos".
+          CONN=$(echo "$CONN" | sed 's#/?#/bankx?#')
+          kubectl create secret generic productos-mongo-secret \
+            --from-literal=mongo-uri="$CONN" --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Deploy to AKS
+        run: |
+          sed -i "s|IMAGE_PLACEHOLDER|${IMAGE}:${GITHUB_SHA}|" k8s/deployment.yaml
+          kubectl apply -f k8s/
+          kubectl rollout status deployment/$APP --timeout=300s
+
+      - name: Show resources
+        if: always()
+        run: kubectl get deploy,svc,ingress,pods -o wide
+
+      - name: Diagnose rollout failure
+        if: failure()
+        run: |
+          kubectl get pods -l app=$APP -o wide
+          POD=$(kubectl get pods -l app=$APP --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1:].metadata.name}')
+          echo "=== Pod mas reciente: $POD"
+          kubectl describe pod "$POD" | tail -40
+          echo "=== Logs actuales"
+          kubectl logs "$POD" --tail=150 || true
+          echo "=== Logs del arranque anterior (si se reinicio)"
+          kubectl logs "$POD" --previous --tail=150 || true

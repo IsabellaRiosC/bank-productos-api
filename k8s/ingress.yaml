@@ -1,0 +1,18 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: productos-ingress
+  namespace: default
+spec:
+  ingressClassName: nginx
+  rules:
+    - http:
+        paths:
+          # Ruta mas especifica que /api (transactions-ingress): nginx la prioriza.
+          - path: /api/v1/productos
+            pathType: Prefix
+            backend:
+              service:
+                name: productos-api
+                port:
+                  number: 8080
